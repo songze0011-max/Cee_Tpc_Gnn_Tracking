@@ -7,6 +7,7 @@ option(CEE_TPC_CPU_TEST "Build with CPU execution for local testing only" OFF)
 
 add_library(cee_tpc_gnn STATIC
     src/PreProcessing.cc
+    src/MetricLearning.cc
     src/EdgeClassificationGNN.cc
     src/Training.cc
     src/PostProcessing.cc
@@ -19,6 +20,10 @@ target_link_libraries(cee_tpc_gnn PUBLIC ${TORCH_LIBRARIES})
 set_target_properties(cee_tpc_gnn PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(CEE_TPC_CPU_TEST)
     target_compile_definitions(cee_tpc_gnn PRIVATE CEE_TPC_CPU_TEST)
+else()
+    enable_language(CUDA)
+    target_sources(cee_tpc_gnn PRIVATE src/CudaPostProcessing.cu)
+    set_target_properties(cee_tpc_gnn PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
 endif()
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

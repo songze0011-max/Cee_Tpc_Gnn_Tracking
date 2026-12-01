@@ -7,13 +7,11 @@
 
 namespace cee_tpc::detail {
 
-EdgeGNN::EdgeGNN(GraphCuts cuts, torch::Tensor scale) {
+EdgeGNN::EdgeGNN(torch::Tensor coordinate_scale, torch::Tensor feature_scale) {
     constexpr int hidden = 32;
     constexpr int edge_input = 2 * hidden + 5;
-    const auto distance = static_cast<float>(cuts.max_distance);
-    node_scale = register_buffer("node_scale", std::move(scale));
-    edge_scale = register_buffer("edge_scale", torch::tensor({distance, distance, distance, distance,
-                                                             static_cast<float>(cuts.max_gap)}));
+    node_scale = register_buffer("node_scale", std::move(coordinate_scale));
+    edge_scale = register_buffer("edge_scale", std::move(feature_scale));
     encode = register_module("encode", torch::nn::Sequential(torch::nn::Linear(3, hidden), torch::nn::ReLU()));
     message = register_module("message", torch::nn::Sequential(torch::nn::Linear(edge_input, hidden), torch::nn::ReLU()));
     update = register_module("update", torch::nn::Sequential(torch::nn::Linear(2 * hidden, hidden), torch::nn::ReLU()));

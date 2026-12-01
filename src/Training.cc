@@ -50,10 +50,10 @@ Metrics metrics(const EdgeScores& data, double threshold) {
 
 } // namespace
 
-std::vector<EventSplit> train(const std::vector<std::vector<Hit>>& events, GraphCuts cuts,
+std::vector<EventSplit> train(const std::vector<std::vector<Hit>>& events, GraphConfig graph_config,
                               int epochs, const std::string& checkpoint) {
     const auto device = run_device();
-    validate_cuts(cuts);
+    validate_graph_config(graph_config);
     if (events.size() < 3 || epochs < 1) {
         throw std::invalid_argument("Training needs at least three events and one epoch");
     }
@@ -63,9 +63,28 @@ std::vector<EventSplit> train(const std::vector<std::vector<Hit>>& events, Graph
     std::shuffle(event_order.begin(), event_order.end(), random);
     const auto split_size = std::max<std::size_t>(1, events.size() / 10);
     std::vector<EventSplit> splits(events.size(), EventSplit::train);
+    const auto validation_begin = event_order.begin() + split_size;
+    const auto training_begin = validation_begin + split_size;
+    const std::vector<std::size_t> validation_ids(validation_begin, training_begin);
+    const std::vector<std::size_t> train_ids(training_begin, event_order.end());
+    std::array<float, 4> input_scale{1, 1, 1, 1};
+    for (const auto index : train_ids) {
+        for (const auto& hit : events[index]) {
+            for (std::size_t axis = 0; axis < hit.position.size(); ++axis) {
+                input_scale[axis] = std::max(input_scale[axis], std::abs(hit.position[axis]));
+            }
+            input_scale[3] = std::max(input_scale[3], static_cast<float>(hit.row));
+        }
+    }
+    torch::manual_seed(42);
+    std::cout << "Device: " << device << '\n';
+    HitEmbedding embedding(torch::tensor(std::vector<float>(input_scale.begin(), input_scale.end())));
+    embedding.to(device);
+    train_embedding(embedding, events, train_ids, epochs, device);
+    graph_config = select_graph_config(embedding, events, validation_ids, graph_config, device);
 
     std::vector<Graph> testing, validation, training;
-    auto scale = torch::ones({3}, torch::kFloat32);
+    auto edge_scale = torch::ones({5}, torch::kFloat32);
     bool has_positive = false, has_negative = false;
     for (std::size_t i = 0; i < event_order.size(); ++i) {
         const auto index = event_order[i];
@@ -74,13 +93,17 @@ std::vector<EventSplit> train(const std::vector<std::vector<Hit>>& events, Graph
         } else if (i < 2 * split_size) {
             splits[index] = EventSplit::validation;
         }
-        for (auto& graph : build_event(events[index], cuts)) {
+        for (auto& graph : build_event(events[index], embedding, graph_config, device)) {
+            graph.positions = graph.positions.cpu();
+            graph.edges = graph.edges.cpu();
+            graph.features = graph.features.cpu();
+            graph.labels = graph.labels.cpu();
             if (splits[index] == EventSplit::test) {
                 testing.push_back(std::move(graph));
             } else if (splits[index] == EventSplit::validation) {
                 validation.push_back(std::move(graph));
             } else if (graph.labels.ge(0).any().item<bool>()) {
-                scale = torch::maximum(scale, graph.positions.abs().amax({0}));
+                edge_scale = torch::maximum(edge_scale, graph.features.abs().amax({0}));
                 has_positive |= graph.labels.eq(1).any().item<bool>();
                 has_negative |= graph.labels.eq(0).any().item<bool>();
                 training.push_back(std::move(graph));
@@ -91,12 +114,11 @@ std::vector<EventSplit> train(const std::vector<std::vector<Hit>>& events, Graph
         throw std::invalid_argument("Training split must contain both candidate edge labels");
     }
 
-    torch::manual_seed(42);
-    EdgeGNN model(cuts, scale);
+    EdgeGNN model(torch::tensor({input_scale[0], input_scale[1], input_scale[2]}), edge_scale);
     model.to(device);
     torch::optim::AdamW optimizer(model.parameters(), torch::optim::AdamWOptions(0.001));
     torch::nn::BCEWithLogitsLoss loss_fn;
-    std::cout << "Device: " << device << "\nGraphs: train=" << training.size()
+    std::cout << "Graphs: train=" << training.size()
               << ", validation=" << validation.size() << ", test=" << testing.size() << '\n';
     for (int epoch = 0; epoch < epochs; ++epoch) {
         model.train();
@@ -129,15 +151,18 @@ std::vector<EventSplit> train(const std::vector<std::vector<Hit>>& events, Graph
         }
     }
     const auto [precision, recall, f1] = metrics(evaluate(model, testing, device), threshold);
-    std::cout << "Threshold=" << threshold << ", test edge precision=" << precision
+    std::cout << "Threshold=" << threshold << ", test candidate-edge precision=" << precision
               << ", recall=" << recall << ", F1=" << f1 << '\n';
 
-    torch::serialize::OutputArchive output, weights;
+    torch::serialize::OutputArchive output, weights, embedding_weights;
     model.to(torch::kCPU);
     model.save(weights);
+    embedding.to(torch::kCPU);
+    embedding.save(embedding_weights);
     output.write("model", weights);
-    output.write("max_distance", torch::tensor(cuts.max_distance, torch::kFloat64));
-    output.write("max_gap", torch::tensor(cuts.max_gap, torch::kInt32));
+    output.write("embedding", embedding_weights);
+    output.write("radius", torch::tensor(graph_config.radius, torch::kFloat64));
+    output.write("max_neighbors", torch::tensor(graph_config.max_neighbors, torch::kInt32));
     output.write("threshold", torch::tensor(threshold, torch::kFloat64));
     output.save_to(checkpoint);
     return splits;

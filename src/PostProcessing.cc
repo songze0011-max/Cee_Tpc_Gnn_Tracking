@@ -1,17 +1,17 @@
 #include "TrackingInternal.hh"
 
-#include <map>
 #include <numeric>
 
 namespace cee_tpc::detail {
 
-void append_tracks(const Graph& graph, const torch::Tensor& scores, double threshold, std::vector<Track>& tracks) {
-    const auto edges = graph.edges.accessor<std::int64_t, 2>();
+std::vector<std::int64_t> find_cpu_components(const Graph& graph, const torch::Tensor& scores, double threshold) {
+    const auto host_edges = graph.edges.cpu();
+    const auto edges = host_edges.accessor<std::int64_t, 2>();
     const auto values = scores.accessor<float, 1>();
-    std::vector<std::size_t> parents(graph.hit_ids.size());
-    std::iota(parents.begin(), parents.end(), 0);
+    std::vector<std::int64_t> parents(graph.hit_ids.size());
+    std::iota(parents.begin(), parents.end(), std::int64_t{0});
     std::vector<bool> linked(graph.hit_ids.size());
-    const auto root = [&](std::size_t node) {
+    const auto root = [&](std::int64_t node) {
         while (parents[node] != node) {
             parents[node] = parents[parents[node]];
             node = parents[node];
@@ -25,15 +25,25 @@ void append_tracks(const Graph& graph, const torch::Tensor& scores, double thres
             linked[src] = linked[dst] = true;
         }
     }
-    std::map<std::size_t, std::size_t> components;
     for (std::size_t i = 0; i < graph.hit_ids.size(); ++i) {
-        if (linked[i]) {
-            const auto [entry, inserted] = components.try_emplace(root(i), tracks.size());
-            if (inserted) {
-                tracks.push_back({graph.sector, {}});
-            }
-            tracks[entry->second].hit_ids.push_back(graph.hit_ids[i]);
+        parents[i] = linked[i] ? root(i) : -1;
+    }
+    return parents;
+}
+
+void append_track_components(const Graph& graph, const std::int64_t* components, std::vector<Track>& tracks) {
+    std::vector<std::int64_t> track_indices(graph.hit_ids.size(), -1);
+    for (std::size_t i = 0; i < graph.hit_ids.size(); ++i) {
+        const auto component = components[i];
+        if (component < 0) {
+            continue;
         }
+        auto& index = track_indices[component];
+        if (index < 0) {
+            index = static_cast<std::int64_t>(tracks.size());
+            tracks.push_back({graph.sector, {}});
+        }
+        tracks[index].hit_ids.push_back(graph.hit_ids[i]);
     }
 }
 
